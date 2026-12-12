@@ -5,7 +5,7 @@ import os
 import json
 import re
 from typing import Any, Dict, List, Optional, Union
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -14,6 +14,9 @@ import dotenv
 import requests
 from fastmcp import FastMCP, Context
 from prometheus_mcp_server.logging_config import get_logger
+from prometheus_mcp_server.fork_extensions import (
+    Sanitizer, env_or_file, is_retryable, sanitizer_from_env, split_urls,
+)
 
 dotenv.load_dotenv()
 
@@ -157,14 +160,25 @@ class PrometheusConfig:
     custom_headers: Optional[Dict[str, str]] = None
     # Request timeout in seconds to prevent hanging requests (DDoS protection)
     request_timeout: int = 30
+    # Fork: servers tried in order when the previous one is unreachable or answers 5xx
+    fallback_urls: List[str] = field(default_factory=list)
+    # Fork: masks identifying data in everything returned from Prometheus
+    sanitizer: Optional[Sanitizer] = None
+
+_urls = split_urls(os.environ.get("PROMETHEUS_URL", ""))
+_sanitizer = sanitizer_from_env()
 
 config = PrometheusConfig(
-    url=os.environ.get("PROMETHEUS_URL", ""),
+    url=_urls[0] if _urls else "",
+    fallback_urls=_urls[1:],
+    sanitizer=_sanitizer,
     url_ssl_verify=os.environ.get("PROMETHEUS_URL_SSL_VERIFY", "True").lower() in ("true", "1", "yes"),
-    disable_prometheus_links=os.environ.get("PROMETHEUS_DISABLE_LINKS", "False").lower() in ("true", "1", "yes"),
-    username=os.environ.get("PROMETHEUS_USERNAME", ""),
-    password=os.environ.get("PROMETHEUS_PASSWORD", ""),
-    token=os.environ.get("PROMETHEUS_TOKEN", ""),
+    # Links embed the server URL, so they are disabled while sanitizing.
+    disable_prometheus_links=_sanitizer is not None
+    or os.environ.get("PROMETHEUS_DISABLE_LINKS", "False").lower() in ("true", "1", "yes"),
+    username=env_or_file("PROMETHEUS_USERNAME"),
+    password=env_or_file("PROMETHEUS_PASSWORD"),
+    token=env_or_file("PROMETHEUS_TOKEN"),
     org_id=os.environ.get("ORG_ID", ""),
     mcp_server_config=MCPServerConfig(
         mcp_server_transport=os.environ.get("PROMETHEUS_MCP_SERVER_TRANSPORT", "stdio").lower(),
@@ -194,7 +208,8 @@ def make_prometheus_request(endpoint, params=None):
     if not config.url_ssl_verify:
         logger.warning("SSL certificate verification is disabled. This is insecure and should not be used in production environments.", endpoint=endpoint)
 
-    url = f"{config.url.rstrip('/')}/api/v1/{endpoint}"
+    urls = [f"{base.rstrip('/')}/api/v1/{endpoint}" for base in [config.url, *config.fallback_urls]]
+    url = urls[0]
     url_ssl_verify = config.url_ssl_verify
     auth = get_prometheus_auth()
     headers = {}
@@ -221,15 +236,25 @@ def make_prometheus_request(endpoint, params=None):
     try:
         logger.debug("Making Prometheus API request", endpoint=endpoint, url=url, params=params, headers=headers, timeout=config.request_timeout)
 
-        # Make the request with appropriate headers, auth, and timeout (DDoS protection)
-        response = requests.get(url, params=params, auth=auth, headers=headers, verify=url_ssl_verify, cert=client_cert, timeout=config.request_timeout)
-
-        response.raise_for_status()
+        # Make the request with appropriate headers, auth, and timeout (DDoS protection).
+        # Fork: try the next configured server on connection errors and 5xx answers.
+        for index, url in enumerate(urls):
+            try:
+                response = requests.get(url, params=params, auth=auth, headers=headers, verify=url_ssl_verify, cert=client_cert, timeout=config.request_timeout)
+                response.raise_for_status()
+                break
+            except requests.exceptions.RequestException as e:
+                status = e.response.status_code if getattr(e, "response", None) is not None else None
+                if index == len(urls) - 1 or not is_retryable(status):
+                    raise
+                logger.warning("Prometheus server failed, trying the next one", server_index=index, error_type=type(e).__name__)
         result = response.json()
         
         if result["status"] != "success":
             error_msg = result.get('error', 'Unknown error')
             logger.error("Prometheus API returned error", endpoint=endpoint, error=error_msg, status=result["status"])
+            if config.sanitizer:
+                error_msg = config.sanitizer(str(error_msg))
             raise ValueError(f"Prometheus API error: {error_msg}")
         
         data_field = result.get("data", {})
@@ -238,10 +263,13 @@ def make_prometheus_request(endpoint, params=None):
         else:
             result_type = "list"
         logger.debug("Prometheus API request successful", endpoint=endpoint, result_type=result_type)
-        return result["data"]
+        return config.sanitizer(result["data"]) if config.sanitizer else result["data"]
     
     except requests.exceptions.RequestException as e:
         logger.error("HTTP request to Prometheus failed", endpoint=endpoint, url=url, error=str(e), error_type=type(e).__name__)
+        if config.sanitizer:
+            # Fork: exception texts reach the model and usually contain the server URL.
+            raise RuntimeError(config.sanitizer(f"{type(e).__name__}: {e}")) from None
         raise
     except json.JSONDecodeError as e:
         logger.error("Failed to parse Prometheus response as JSON", endpoint=endpoint, url=url, error=str(e))
